@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from itertools import islice
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from singer_sdk import typing as th  # JSON Schema typing helpers
@@ -12,7 +13,7 @@ from tap_github.client import GitHubGraphqlStream, GitHubRestStream
 from tap_github.schema_objects import user_object
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from singer_sdk.tap_base import Tap
 
@@ -22,7 +23,7 @@ class UserStream(GitHubRestStream):
 
     name = "users"
     replication_key = "updated_at"
-    tolerated_http_errors = [404, 403]
+    tolerated_http_errors: ClassVar[list[int]] = [404, 403]
 
     @property
     def path(self) -> str:  # type: ignore
@@ -56,7 +57,9 @@ class UserStream(GitHubRestStream):
             return [{"id": user_id} for user_id in self.config["user_ids"]]
         return None
 
-    def get_child_context(self, record: dict, context: dict | None) -> dict:
+    def get_child_context(
+        self, record: dict, context: Mapping[str, Any] | None
+    ) -> dict:
         return {
             "username": record["login"],
             "user_id": record["id"],
@@ -140,7 +143,9 @@ class UserStream(GitHubRestStream):
         self.logger.info(f"Running the tap on {len(users_with_ids)} users")
         return users_with_ids
 
-    def get_records(self, context: dict | None) -> Iterable[dict[str, Any]]:
+    def get_records(
+        self, context: Mapping[str, Any] | None
+    ) -> Iterable[dict[str, Any]]:
         """
         Override the parent method to allow skipping API calls
         if the stream is deselected and skip_parent_streams is True in config.
@@ -226,7 +231,9 @@ class StarredStream(GitHubRestStream):
         headers["Accept"] = "application/vnd.github.v3.star+json"
         return headers
 
-    def post_process(self, row: dict, context: dict | None = None) -> dict:
+    def post_process(
+        self, row: dict, context: Mapping[str, Any] | None = None
+    ) -> dict:
         """
         Add a repo_id top-level field to be used as state replication key.
         """
@@ -291,6 +298,58 @@ class UserContributedToStream(GitHubGraphqlStream):
     # TODO - change partitioning key to user_id?
     state_partitioning_keys: ClassVar[list[str]] = ["username"]
     ignore_parent_replication_key = True
+    MAX_RESULTS_LIMIT = 1000
+
+    @staticmethod
+    def _is_resource_limits_exceeded(error: FatalAPIError) -> bool:
+        if len(error.args) < 2:
+            return False
+
+        response = error.args[1]
+        try:
+            payload = response.json()
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+        if not isinstance(payload, dict):
+            return False
+
+        errors = payload.get("errors")
+        return isinstance(errors, list) and bool(errors) and all(
+            isinstance(item, dict)
+            and item.get("type") == "RESOURCE_LIMITS_EXCEEDED"
+            for item in errors
+        )
+
+    def get_records(
+        self, context: Mapping[str, Any] | None
+    ) -> Iterable[dict[str, Any]]:
+        """Return up to 1,000 repositories contributed to for one user."""
+        assert context is not None, f"Context cannot be empty for '{self.name}' stream."
+        username = context["username"]
+        record_count = 0
+
+        try:
+            for record in islice(
+                super().get_records(context), self.MAX_RESULTS_LIMIT
+            ):
+                record_count += 1
+                yield record
+        except FatalAPIError as error:
+            if not self._is_resource_limits_exceeded(error):
+                raise
+            self.logger.warning(
+                f"Stopping remaining records for user {username} in {self.name} after "
+                f"{record_count} records emitted: GitHub returned only "
+                "RESOURCE_LIMITS_EXCEEDED errors."
+            )
+            return
+
+        if record_count == self.MAX_RESULTS_LIMIT:
+            self.logger.warning(
+                f"The {self.MAX_RESULTS_LIMIT:,}-record limit was reached for "
+                f"{self.name} user {username}; results may be truncated."
+            )
 
     @property
     def query(self) -> str:

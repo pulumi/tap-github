@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import re
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bs4 import BeautifulSoup
 from dateutil.parser import isoparse
 from singer_sdk._singerlib import Catalog
+from singer_sdk.exceptions import FatalAPIError
 from singer_sdk.helpers import _catalog as cat_helpers
 
+from tap_github.client import GitHubGraphqlStream
 from tap_github.scraping import parse_counter
 from tap_github.tap import TapGitHub
+from tap_github.user_streams import UserContributedToStream
 
 from .fixtures import (  # noqa: F401
     alternative_sync_chidren,
@@ -191,6 +194,132 @@ def test_get_a_user_in_user_usernames_mode(
     assert '{"username":"aaronsteers"' in captured_out
     assert '{"username":"aaRONsTeeRS"' not in captured_out
     assert '{"username":"EricBoucher"' not in captured_out
+
+
+@pytest.fixture
+def user_contributed_to_stream():
+    tap = MagicMock(config={}, state={}, name="tap-github")
+    return UserContributedToStream(tap=tap)
+
+
+def test_user_contributed_to_skips_only_resource_limited_user(
+    user_contributed_to_stream,
+):
+    limited_username = "resource-limited-user"
+    healthy_username = "healthy-user"
+    healthy_record = {"node_id": "healthy-record"}
+    response = MagicMock()
+    response.json.return_value = {
+        "data": {
+            "user": {
+                "repositoriesContributedTo": {
+                    "nodes": [{"node_id": "partial-failing-record"}]
+                }
+            }
+        },
+        "errors": [
+            {"type": "RESOURCE_LIMITS_EXCEEDED"},
+            {"type": "RESOURCE_LIMITS_EXCEEDED"},
+        ],
+    }
+    error = FatalAPIError("Graphql error", response)
+
+    with (
+        patch.object(
+            GitHubGraphqlStream,
+            "get_records",
+            side_effect=[error, iter([healthy_record])],
+        ),
+        patch.object(user_contributed_to_stream.logger, "warning") as warning,
+    ):
+        assert list(
+            user_contributed_to_stream.get_records(
+                {"username": limited_username, "user_id": "1"}
+            )
+        ) == []
+        assert list(
+            user_contributed_to_stream.get_records(
+                {"username": healthy_username, "user_id": "2"}
+            )
+        ) == [healthy_record]
+
+    warning.assert_called_once()
+    assert "Stopping remaining records" in warning.call_args.args[0]
+    assert limited_username in warning.call_args.args[0]
+    assert user_contributed_to_stream.name in warning.call_args.args[0]
+    assert "0 records emitted" in warning.call_args.args[0]
+    assert "RESOURCE_LIMITS_EXCEEDED" in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(
+            {
+                "errors": [
+                    {"type": "RESOURCE_LIMITS_EXCEEDED"},
+                    {"type": "SOMETHING_ELSE"},
+                ]
+            },
+            id="mixed",
+        ),
+        pytest.param(
+            {"errors": [{"type": "SOMETHING_ELSE"}]},
+            id="unrelated",
+        ),
+        pytest.param({"errors": []}, id="empty"),
+        pytest.param({"errors": [{}]}, id="malformed-error"),
+        pytest.param({}, id="missing-errors"),
+    ],
+)
+def test_user_contributed_to_reraises_other_fatal_errors(
+    user_contributed_to_stream, payload
+):
+    response = MagicMock()
+    response.json.return_value = payload
+    error = FatalAPIError("Graphql error", response)
+
+    with (
+        patch.object(GitHubGraphqlStream, "get_records", side_effect=error),
+        pytest.raises(FatalAPIError) as exc_info,
+    ):
+        list(
+            user_contributed_to_stream.get_records(
+                {"username": "fatal-user", "user_id": "1"}
+            )
+        )
+
+    assert exc_info.value is error
+
+
+def test_user_contributed_to_caps_each_user_at_1000_records(
+    user_contributed_to_stream,
+):
+    username = "high-volume-user"
+    source_records = iter({"node_id": str(index)} for index in range(1001))
+
+    with (
+        patch.object(
+            GitHubGraphqlStream,
+            "get_records",
+            return_value=source_records,
+        ),
+        patch.object(user_contributed_to_stream.logger, "warning") as warning,
+    ):
+        records = list(
+            user_contributed_to_stream.get_records(
+                {"username": username, "user_id": "1"}
+            )
+        )
+
+    assert len(records) == 1000
+    assert records[-1] == {"node_id": "999"}
+    assert next(source_records) == {"node_id": "1000"}
+    warning.assert_called_once()
+    assert username in warning.call_args.args[0]
+    assert "1,000" in warning.call_args.args[0]
+    assert "limit was reached" in warning.call_args.args[0]
+    assert "may be truncated" in warning.call_args.args[0]
 
 
 @pytest.mark.repo_list(["torvalds/linux"])
